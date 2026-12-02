@@ -1,0 +1,131 @@
+# Local development (hot reload): docker compose --profile dev up --build --watch
+# Production build:               docker compose --profile prod up --build -d
+# Stop either one:                docker compose --profile "*" down
+name: fashion
+
+x-database-url: &database-url postgresql://fashion:${POSTGRES_PASSWORD:-fashion}@db:5432/fashion
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: fashion
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fashion}
+      POSTGRES_DB: fashion
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "fashion"]
+      interval: 5s
+      retries: 10
+
+  # ---------- development ----------
+
+  api-dev:
+    profiles: [dev]
+    build:
+      context: .
+      target: dev
+    # --env-mode=loose lets the variables below through Turborepo.
+    command: sh -c "pnpm --filter @fashion/api db:update && pnpm turbo run dev --filter=@fashion/api... --env-mode=loose"
+    environment:
+      DATABASE_URL: *database-url
+      JWT_SECRET: dev-only-secret
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./seed:/app/seed:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    develop:
+      watch:
+        - path: ./apps/api/src
+          action: sync
+          target: /app/apps/api/src
+        - path: ./packages/shared/src
+          action: sync
+          target: /app/packages/shared/src
+        - path: ./apps/api/package.json
+          action: rebuild
+        - path: ./packages/shared/package.json
+          action: rebuild
+        - path: ./pnpm-lock.yaml
+          action: rebuild
+
+  web-dev:
+    profiles: [dev]
+    build:
+      context: .
+      target: dev
+    command: pnpm --filter @fashion/web dev --host
+    ports:
+      - "5173:5173"
+    develop:
+      watch:
+        - path: ./apps/web/src
+          action: sync
+          target: /app/apps/web/src
+        - path: ./apps/web/public
+          action: sync
+          target: /app/apps/web/public
+        - path: ./apps/web/package.json
+          action: rebuild
+        - path: ./pnpm-lock.yaml
+          action: rebuild
+
+  # ---------- production ----------
+
+  # Updates the database schema, then exits.
+  migrate:
+    profiles: [prod]
+    build:
+      context: .
+      target: build
+    command: pnpm --filter @fashion/api db:update
+    environment:
+      DATABASE_URL: *database-url
+    volumes:
+      - ./seed:/app/seed:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    profiles: [prod]
+    build:
+      context: .
+      target: api
+    # Refuses to start without a secret.
+    command:
+      - sh
+      - -c
+      - ': "$${JWT_SECRET:?set JWT_SECRET in .env}" && exec node dist/main.js'
+    environment:
+      DATABASE_URL: *database-url
+      JWT_SECRET: ${JWT_SECRET:-}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8080}
+    ports:
+      - "3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    profiles: [prod]
+    build:
+      context: .
+      target: web
+      args:
+        VITE_BRAND: ${VITE_BRAND:-SHOP.CO}
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  db-data:
